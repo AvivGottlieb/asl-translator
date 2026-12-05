@@ -8,7 +8,8 @@ from mediapipe.tasks.python import vision
 # ----------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------
-DB_DIR = "asl_database"        # the "database": one sub-folder per letter
+HERE = os.path.dirname(os.path.abspath(__file__))   # folder of this script
+DB_DIR = os.path.join(HERE, "asl_database")  # the "database": one sub-folder per letter
 SAMPLES_PER_LETTER = 200      # vectors saved each time you record a letter
 CAPTURE_EVERY_N_FRAMES = 3     # spacing between saved samples (variety)
 DELETE_OLD_IMAGES = False      # True = also delete .jpg files from older versions
@@ -18,10 +19,15 @@ UNKNOWN_DISTANCE = 0.8         # larger distance than this -> show "?"
 
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/"
              "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task")
-MODEL_PATH = "hand_landmarker.task"
+MODEL_PATH = os.path.join(HERE, "hand_landmarker.task")
 if not os.path.exists(MODEL_PATH):
     print("Downloading model...")
     urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
+
+# MediaPipe can't open files whose path has Hebrew (non-English) characters
+# on Windows, so Python reads the model and hands MediaPipe the bytes.
+with open(MODEL_PATH, "rb") as f:
+    MODEL_BYTES = f.read()
 
 # Landmark indices
 WRIST = 0
@@ -150,7 +156,7 @@ class GestureDB:
 db = GestureDB(DB_DIR)
 
 options = vision.HandLandmarkerOptions(
-    base_options=mp_python.BaseOptions(model_asset_path=MODEL_PATH),
+    base_options=mp_python.BaseOptions(model_asset_buffer=MODEL_BYTES),
     running_mode=vision.RunningMode.VIDEO,
     num_hands=2,
     min_hand_detection_confidence=0.5,
