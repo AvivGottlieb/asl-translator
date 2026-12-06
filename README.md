@@ -16,10 +16,20 @@ py -3.12 -m pip install -r requirements.txt
 On the first run the program downloads the hand, face and body models by itself (about 17 MB).
 
 ## Running
+The whole program is in **one file**, `asl_translator.py`:
 ```
-py -3.12 amMergedH.py
+py -3.12 asl_translator.py
 ```
-Or in VS Code: open `amMergedH.py`, check that the bottom-right corner says **Python 3.12**, and press ▶.
+Or in VS Code: open `asl_translator.py`, check that the bottom-right corner says **Python 3.12**, and press ▶.
+
+### Natural voices (optional)
+`asl_translator.py` speaks with **real human voices** (ElevenLabs) that carry the emotion: an angry face really shouts, a sad one sounds sad.
+
+1. Make a free account at elevenlabs.io → profile → **API keys** → create a key.
+2. In PowerShell, once: `setx ELEVENLABS_API_KEY "your-key"` and reopen VS Code.
+3. `py -3.12 asl_translator.py`
+
+Every clip is saved in `audio_cache/`, so each word costs credits only once (free plan: 10,000 characters a month). Without a key, internet or credits it uses the normal Windows voice.
 
 At the start screen choose a mode:
 - **1 - Presenting** – translate: sign, and the text is written.
@@ -69,7 +79,11 @@ Every word you record is uploaded to GitHub automatically, and a deleted word is
 ## Files
 | File | What it is |
 |---|---|
-| `amMergedH.py` | **the main program** |
+| `amMergedH.py` | the main program with the Windows voice |
+| `asl_translator.py` | **everything in one file** (natural voices) – run this |
+| | *The files below are the same code split into parts (for editing):* |
+| `amNatural.py` | the main program with natural ElevenLabs voices |
+| `natural_speaker.py` | the natural voices (emotion tags, voice choice, cache) |
 | `asl_ui.py` | the screen design (menu, cards, text box) |
 | `hand_asl_learner_VectorVer.py` | older version: letters + age/gender detection + voice |
 | `face_age_gender.py` | age and gender from the face (to choose a voice) |

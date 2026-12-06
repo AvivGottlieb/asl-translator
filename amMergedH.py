@@ -1119,7 +1119,7 @@ def find_existing(word):
 def add_more(name, kind):
     """Record more vectors for a sign that already exists (same folder, appended)."""
     global rec_label, word_hands, dynamic, typed_count, takes_saved, state, message
-    global rec_count, adding_more, rec_kind
+    global adding_more, rec_kind
     rec_label, adding_more, message = name, True, ""
     typed_count, takes_saved = "", 0
     if kind == "letter":

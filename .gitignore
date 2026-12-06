@@ -226,3 +226,4 @@ __marimo__/
 *.task
 .vscode/
 asl_deleted/
+audio_cache/
