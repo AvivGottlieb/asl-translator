@@ -28,6 +28,20 @@ VOICE_STYLES = [
     ("Microsoft Zira Desktop",  0.85, -3),   # Elderly woman: lower, slower
 ]
 DEFAULT_VOICE = 2              # used while the face is still being analysed
+
+# Tone of voice for each facial mood (on top of the age / gender voice):
+#   pitch  = x pitch            speed  = + faster / - slower (Windows steps)
+#   volume = loudness (0-1)     curve  = pitch at the start -> at the end
+#   vibrato = pitch shake       effect = sound colour       end = punctuation
+MOOD_TONES = {
+    #           pitch speed volume  curve         vibrato effect    end
+    "NEUTRAL": (1.00,  0,   0.70, (1.00, 1.00), 0.00, None,      ""),
+    "HAPPY":   (1.20,  2,   0.85, (0.92, 1.18), 0.00, "bright",  "!"),  # high, rising, lively
+    "SAD":     (0.84, -4,   0.35, (1.04, 0.86), 0.00, "soft",    "."),  # low, falling, slow, quiet
+    "ANGRY":   (1.22,  3,   1.00, (1.15, 0.92), 0.00, "shout",   "!"),  # SHOUTING: loud, high,
+                                                                         # fast, rough
+    "WORRIED": (1.08, -1,   0.55, (1.00, 1.06), 0.05, "tremble", "?"),  # shaky, unsure
+}
 LETTER_SLOWER = -2             # letters are said a bit slower, so they're clear
 VOLUME = 0.9                   # loudness of every clip (1.0 = maximum)
 LEAD_SILENCE = 0.08            # seconds of silence before each letter
@@ -93,12 +107,24 @@ class Speaker:
         self.enabled = True
         print("Sound is on (S = mute).")
 
-    def say(self, letter, voice):
-        """Queue a letter to be spoken. voice = index into VOICE_STYLES or None."""
+    def say(self, letter, voice, mood="NEUTRAL"):
+        """Queue a letter to be spoken. voice = index into VOICE_STYLES or None,
+        mood = a key of MOOD_TONES. Letters may be skipped if the speaker is
+        behind (it catches up)."""
         if not self.enabled or self.muted:
             return
         text = LETTER_SOUNDS.get(letter.upper(), letter)
-        self.jobs.put((DEFAULT_VOICE if voice is None else voice, text))
+        self.jobs.put((DEFAULT_VOICE if voice is None else voice, text,
+                       mood if mood in MOOD_TONES else "NEUTRAL", True))
+
+    def say_text(self, text, voice, mood="NEUTRAL"):
+        """Queue a word / sentence. These are never skipped."""
+        text = " ".join(text.replace("_", " ").split()).lower()
+        if not self.enabled or self.muted or not text:
+            return
+        mood = mood if mood in MOOD_TONES else "NEUTRAL"
+        text += MOOD_TONES[mood][-1]       # "!" / "?" changes Windows' intonation
+        self.jobs.put((DEFAULT_VOICE if voice is None else voice, text, mood, False))
 
     def toggle_mute(self):
         self.muted = not self.muted
@@ -125,12 +151,11 @@ class Speaker:
             job = self.jobs.get()
             if job is None:
                 return
-            while not self.jobs.empty():    # behind? skip to the newest letter
-                job = self.jobs.get()
-                if job is None:
-                    return
+            voice, text, mood, droppable = job
+            if droppable and not self.jobs.empty():
+                continue                    # behind: skip this letter, not words
             try:
-                samples = self._clip(*job)
+                samples = self._clip(voice, text, mood)
                 self.done.clear()
                 with self.lock:
                     self.buf, self.pos = samples, 0
@@ -138,12 +163,16 @@ class Speaker:
             except Exception as e:          # never crash the camera program
                 print("Sound error:", e)
 
-    def _clip(self, voice, text):
-        if (voice, text) not in self.cache:
+    def _clip(self, voice, text, mood="NEUTRAL"):
+        key = (voice, text, mood)
+        if key not in self.cache:
             name, pitch, speed = VOICE_STYLES[voice]
+            m_pitch, m_speed, volume, curve, vibrato, effect, _ = MOOD_TONES[mood]
+            pitch, speed = pitch * m_pitch, speed + m_speed     # age/gender + mood
             # Raising the pitch by stretching also speeds the clip up, so ask
             # Windows to speak slower by the same amount (rate 10 = 3x faster).
-            rate = round(speed + LETTER_SLOWER - 10 * math.log(pitch) / math.log(3))
+            avg = pitch * (curve[0] + curve[1]) / 2
+            rate = round(speed + LETTER_SLOWER - 10 * math.log(avg) / math.log(3))
             rate = max(-10, min(10, rate))
             self.proc.stdin.write(f"{name}|{rate}|{self.wav_path}|{text}\n")
             self.proc.stdin.flush()
@@ -156,18 +185,38 @@ class Speaker:
             loud = np.flatnonzero(np.abs(x) > 0.01)    # cut long silence at the ends
             if len(loud):                              # (keep soft starts like "f", "h")
                 x = x[max(0, loud[0] - sr // 20): loud[-1] + sr // 10]
-            # Convert to the sound card's rate, and change the pitch in the same
-            # step: a shorter clip played at the same rate = higher pitch (and v.v.)
-            n = int(len(x) * self.out_rate / sr / pitch)
-            x = np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x)
-            x *= VOLUME / max(np.abs(x).max(), 1e-6)   # same loudness for every voice
+            # Convert to the sound card's rate and change the pitch in the same
+            # step: reading the clip faster = higher pitch (and slower = lower).
+            # The speed can change along the word, so the pitch can rise (happy),
+            # fall (sad / angry) or shake (worried).
+            u = np.linspace(0, 1, len(x))                  # progress through the word
+            step = pitch * (curve[0] + (curve[1] - curve[0]) * u)
+            if vibrato:
+                step *= 1 + vibrato * np.sin(2 * np.pi * 5.5 * np.arange(len(x)) / sr)
+            out_time = np.cumsum(self.out_rate / sr / step)    # when each input sample plays
+            x = np.interp(np.arange(int(out_time[-1])), out_time, x)
+            x /= max(np.abs(x).max(), 1e-6)
+            t = np.arange(len(x)) / self.out_rate
+            if effect == "shout":           # angry: SHOUTING - bright, pushed, rough
+                x = np.append(x[0], x[1:] - 0.75 * x[:-1])      # more "edge"
+                x /= max(np.abs(x).max(), 1e-6)
+                x = np.tanh(7.0 * x) / np.tanh(7.0)             # pushed / strained
+                x *= 1 - 0.18 * (0.5 + 0.5 * np.sin(2 * np.pi * 32 * t))   # rasp
+            elif effect == "bright":        # happy: a lighter, brighter sound
+                x = np.append(x[0], x[1:] - 0.4 * x[:-1])
+            elif effect == "soft":          # sad: dull, muffled, tired
+                x = np.convolve(x, np.ones(12) / 12, mode="same")
+                x *= np.linspace(1.0, 0.6, len(x))              # fades away
+            elif effect == "tremble":       # worried: shaky voice
+                x *= 1 - 0.35 * (0.5 + 0.5 * np.sin(2 * np.pi * 6 * t))
+            x *= volume / max(np.abs(x).max(), 1e-6)   # loudness for this mood
             fade = min(len(x) // 4, self.out_rate // 200)   # 5 ms, avoids clicks
             if fade:
                 x[:fade] *= np.linspace(0, 1, fade)
                 x[-fade:] *= np.linspace(1, 0, fade)
             lead = np.zeros(int(LEAD_SILENCE * self.out_rate))
-            self.cache[(voice, text)] = np.concatenate([lead, x]).astype(np.float32)
-        return self.cache[(voice, text)]
+            self.cache[key] = np.concatenate([lead, x]).astype(np.float32)
+        return self.cache[key]
 
     def close(self):
         if self.enabled:

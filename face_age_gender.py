@@ -165,19 +165,24 @@ class FaceVoice:
         male_prob = float(g[1] / g.sum())            # index 1 = male
         return float(pred[2] * 100), male_prob
 
-    def update(self, frame_bgr, mp_img, ts, frame_counter):
+    def update(self, frame_bgr, mp_img, ts, frame_counter, box="detect"):
+        """box="detect": find the face here. Or pass the face box (x, y, w, h)
+        from another face tracker (saves CPU), or None = no face visible."""
         if not self.enabled or frame_counter % ANALYZE_EVERY_N_FRAMES:
             return
         now = time.time()
-        faces = self.detector.detect_for_video(mp_img, ts).detections
-        if not faces:
+        if isinstance(box, str):
+            faces = self.detector.detect_for_video(mp_img, ts).detections
+            box = None
+            if faces:
+                b = max(faces, key=lambda d: d.bounding_box.width *
+                        d.bounding_box.height).bounding_box   # biggest = closest
+                box = (b.origin_x, b.origin_y, b.width, b.height)
+        if box is None:
             self.box = None
             if self.last_seen and now - self.last_seen > FORGET_AFTER_SECONDS:
                 self.reset()                          # person left
             return
-        b = max(faces, key=lambda d: d.bounding_box.width *
-                d.bounding_box.height).bounding_box   # biggest = closest face
-        box = (b.origin_x, b.origin_y, b.width, b.height)
 
         # A face that suddenly appears somewhere else = a different person
         if self.last_box is not None:

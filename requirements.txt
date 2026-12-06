@@ -1,0 +1,8 @@
+# Install everything with:  py -3.12 -m pip install -r requirements.txt
+# (Python 3.12 - mediapipe does not support 3.13 / 3.14 yet)
+mediapipe==0.10.21
+opencv-contrib-python==4.11.0.86
+numpy==1.26.4
+pillow==13.0.0
+onnxruntime==1.32.0     # face -> age / gender (voice choice)
+sounddevice==0.5.6      # speaking the letters
