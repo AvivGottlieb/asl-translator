@@ -801,6 +801,8 @@ VOICE_SLOTS = [("Teen boy",      "male",   ["young"]),
                ("Elderly man",   "male",   ["old", "middle_aged"]),
                ("Elderly woman", "female", ["old", "middle_aged"])]
 VOICE_OVERRIDES = [None, None, None, None, None, None]
+VOICE_CHOICE_FILE = "voice_choice.json"   # the voice chosen by hand (remembered)
+PREVIEW_TEXT = "hi, this is my voice"     # said when you pick a voice
 
 
 class NaturalSpeaker(Speaker):
@@ -808,17 +810,73 @@ class NaturalSpeaker(Speaker):
         super().__init__()            # the Windows voice stays as a backup
         self.key = os.environ.get("ELEVENLABS_API_KEY", "").strip()
         self.online = bool(self.key) and self.enabled
-        self.voice_ids = None         # chosen on the first word (background)
+        self.voice_ids = None         # one voice per face type (chosen automatically)
+        self.voice_list = []          # every ElevenLabs voice in the account
+        self.voices_status = ("loading voices..." if self.online else
+                              "no ElevenLabs key - see the README")
+        self.fixed_voice, self.fixed_name, self.fixed_gender = None, "", ""
         self.model = None
         self.offline_until = 0.0      # no internet: try again after a while
         os.makedirs(CACHE_DIR, exist_ok=True)
+        try:                          # the voice picked by hand last time
+            with open(VOICE_CHOICE_FILE, encoding="utf-8") as f:
+                c = json.load(f)
+            self.fixed_voice = c.get("voice_id")
+            self.fixed_name, self.fixed_gender = c.get("name", ""), c.get("gender", "")
+        except (OSError, ValueError):
+            pass
         if not self.enabled:
             return
         if self.online:
             print("Natural voices: ElevenLabs (clips are saved in audio_cache/).")
+            threading.Thread(target=self._load_voices, daemon=True).start()
         else:
             print("Natural voices are OFF: no ELEVENLABS_API_KEY - using the Windows "
-                  "voice. See natural_speaker.py for how to add the key.")
+                  "voice. See the README for how to add the key.")
+        if self.fixed_voice:
+            print(f"Voice chosen by hand: {self.fixed_name} (Voice button = change)")
+
+    # -- choosing the voice by hand ---------------------------------------------
+    def choose_voice(self, voice=None):
+        """voice = one of self.voice_list, or None = automatic (by the face)."""
+        if voice is None:
+            self.fixed_voice, self.fixed_name, self.fixed_gender = None, "", ""
+        else:
+            self.fixed_voice, self.fixed_name = voice["id"], voice["name"]
+            self.fixed_gender = voice["gender"]
+        try:
+            with open(VOICE_CHOICE_FILE, "w", encoding="utf-8") as f:
+                json.dump({"voice_id": self.fixed_voice, "name": self.fixed_name,
+                           "gender": self.fixed_gender}, f)
+        except OSError:
+            pass
+        if voice is not None:
+            self.preview(voice["id"])
+
+    def preview(self, voice):
+        """Says a short sentence in this voice (voice_id, or a face-type index)."""
+        if self.enabled and not self.muted:
+            self.jobs.put((voice, PREVIEW_TEXT, "NEUTRAL", False))
+
+    def _load_voices(self):
+        """Background: the account's voices (for the picker + automatic choice)."""
+        try:
+            voices = self._fetch_voices()
+            norm = lambda s: str(s or "").replace("_", " ").strip()
+            self.voice_list = sorted(
+                ({"id": v["voice_id"], "name": v.get("name") or v["voice_id"],
+                  "gender": norm((v.get("labels") or {}).get("gender")),
+                  "age": norm((v.get("labels") or {}).get("age")),
+                  "accent": norm((v.get("labels") or {}).get("accent"))}
+                 for v in voices), key=lambda v: (v["gender"], v["name"].lower()))
+            if self.voice_ids is None:
+                self.voice_ids = self._choose_voices(voices)
+            self.voices_status = "" if voices else "no voices in the ElevenLabs account"
+        except _Stop as e:
+            self.voices_status = str(e)
+            self.online = False
+        except Exception as e:
+            self.voices_status = f"could not load the voices ({e})"
 
     # -- what the program calls -----------------------------------------------
     def say(self, letter, voice, mood="NEUTRAL"):
@@ -852,6 +910,10 @@ class NaturalSpeaker(Speaker):
             except Exception as e:        # anything else: this clip only
                 print("Natural voice error:", e)
         # backup: the robotic Windows voice (old program's sound)
+        if isinstance(voice, str) or self.fixed_voice:     # a voice chosen by hand:
+            gender = self.fixed_gender if not isinstance(voice, str) else next(
+                (v["gender"] for v in self.voice_list if v["id"] == voice), "")
+            voice = 3 if gender == "female" else 2         # Windows woman / man
         if is_letter:
             text = LETTER_SOUNDS.get(text[0], text[0])
         else:
@@ -859,9 +921,14 @@ class NaturalSpeaker(Speaker):
         return super()._clip(voice, text, mood)
 
     def _natural(self, voice, text, mood, is_letter):
-        if self.voice_ids is None:
-            self.voice_ids = self._choose_voices()
-        voice_id = self.voice_ids[voice]
+        if isinstance(voice, str):                  # a preview of one voice
+            voice_id = voice
+        elif self.fixed_voice:                      # chosen by hand: always this one
+            voice_id = self.fixed_voice
+        else:                                       # automatic: by the face
+            if self.voice_ids is None:
+                self.voice_ids = self._choose_voices(self._fetch_voices())
+            voice_id = self.voice_ids[voice]
         if is_letter:
             prompt, stability, loud = text, 0.5, MOOD_STYLE[mood][2]
             models = [LETTER_MODEL]
@@ -915,16 +982,18 @@ class NaturalSpeaker(Speaker):
             print("Natural voice model:", self.model)
         return data
 
-    def _choose_voices(self):
-        """Picks 6 different voices from the account by gender + age labels."""
+    def _fetch_voices(self):
         req = urllib.request.Request(API + "/v2/voices?page_size=100",
                                      headers={"xi-api-key": self.key})
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-                voices = json.load(r).get("voices", [])
+                return json.load(r).get("voices", [])
         except urllib.error.HTTPError as e:
             _raise_for(e)
-        norm = lambda s: str(s or "").lower().replace(" ", "_").replace("-", "_")
+
+    def _choose_voices(self, voices):
+        """Picks 6 different voices from the account by gender + age labels."""
+        norm =lambda s: str(s or "").lower().replace(" ", "_").replace("-", "_")
         used, chosen = set(), []
         for (slot, gender, ages), forced in zip(VOICE_SLOTS, VOICE_OVERRIDES):
             pick = forced
@@ -1987,13 +2056,18 @@ painter = Painter()
 fps, fps_time = 0.0, time.time()
 _library_cache = (None, [])
 lib_scroll, lib_scroll_max = 0, 0     # library list scrolled down by (pixels)
+voice_picker = False                  # the "choose a voice" window is open
+picker_scroll, picker_scroll_max = 0, 0
 
 
 def on_mouse(event, x, y, flags, param):
-    global mouse_pos, lib_scroll
-    if event == cv2.EVENT_MOUSEWHEEL:      # wheel scrolls the library list
+    global mouse_pos, lib_scroll, picker_scroll
+    if event == cv2.EVENT_MOUSEWHEEL:      # wheel scrolls the open list
         step = -60 if flags > 0 else 60    # flags > 0 = wheel turned up
-        lib_scroll = max(0, min(lib_scroll_max, lib_scroll + step))
+        if voice_picker:
+            picker_scroll = max(0, min(picker_scroll_max, picker_scroll + step))
+        else:
+            lib_scroll = max(0, min(lib_scroll_max, lib_scroll + step))
         return
     mouse_pos = (x, y)
     if event == cv2.EVENT_LBUTTONDOWN:
@@ -2324,8 +2398,9 @@ def build_screen(frame, hands, msg):
         bx, by_ = ox + bx, oy + by_
         rounded_rect(img, bx, by_, bw_, bh, ACCENT, 12, thickness=2)
         v = face_voice.voice
-        tag = (f"Analyzing face {len(face_voice.readings)}/6" if v is None else
-               VOICES[v][1] + (" (manual)" if face_voice.manual is not None
+        tag = (f"{speaker.fixed_name} (chosen)" if speaker.fixed_voice else
+               f"Analyzing face {len(face_voice.readings)}/6" if v is None else
+               VOICES[v][1] + (" (chosen)" if face_voice.manual is not None
                                else f"  ~{face_voice.age:.0f}"))
         tw = text_width(tag, 17, True) + 24
         rounded_rect(img, bx, max(oy, by_ - 38), tw, 32, ACCENT, 16)
@@ -2413,11 +2488,12 @@ def build_screen(frame, hands, msg):
                  False, "lm")
     # voice (from age + gender): click = change it, like V; and sound on / off
     mute_w, voice_w = 84, 186
-    v = face_voice.voice
-    vlabel = ("Voice: off" if not face_voice.enabled else
-              "Voice: ..." if v is None else f"Voice: {VOICES[v][1]}")
+    vlabel = f"Voice: {voice_label()}"
+    while text_width(vlabel, 14, True) > voice_w - 16 and len(vlabel) > 10:
+        vlabel = vlabel[:-2] + "…"                     # long names: shorten
     buttons.append(Button(px + pw - 18 - mute_w - 8 - voice_w, fy + 40, voice_w, 34,
-                             vlabel, "voice", active=face_voice.manual is not None,
+                             vlabel, "voice", active=voice_picker or bool(
+                                 speaker.fixed_voice) or face_voice.manual is not None,
                              size=14))
     buttons.append(Button(px + pw - 18 - mute_w, fy + 40, mute_w, 34,
                              "Muted" if speaker.muted or not speaker.enabled else "Sound",
@@ -2495,16 +2571,97 @@ def build_screen(frame, hands, msg):
         else:
             draw_library(img, px + 18, ly + 62, pw - 36, ly + lh - 12, show_counts=False)
 
+    if voice_picker:
+        draw_voice_picker(img)
     for b in buttons:
         if b.label:
             b.draw(img, painter, hover=b.hit(*mouse_pos))
     return painter.render(img)
 
 
+def voice_label():
+    """Short name of the voice in use (for the Voice button / face box)."""
+    if speaker.fixed_voice:
+        return speaker.fixed_name or "chosen voice"
+    v = face_voice.voice
+    if v is None:
+        return "..."
+    return VOICES[v][1]                  # (button is blue when chosen by hand)
+
+
+def draw_voice_picker(img):
+    """The 'choose a voice' window, over the camera picture."""
+    global picker_scroll, picker_scroll_max
+    cx, cy, cw, ch = CAM_BOX
+    x, y, w, h = cx + 30, cy + 20, cw - 60, ch - 40
+    painter.jobs = [j for j in painter.jobs               # hide text under the window
+                    if not (x <= j[0][0] <= x + w and y <= j[0][1] <= y + h)]
+    rounded_rect(img, x, y, w, h, CARD, 18)
+    rounded_rect(img, x, y, w, h, BORDER, 18, thickness=2)
+    painter.text((x + 24, y + 18), "Choose the voice", 26, TEXT, True)
+    painter.text((x + 24, y + 56), "Click a voice to hear it. The mood (angry, happy...) "
+                 "is still added to it.", 16, MUTED)
+    buttons.append(Button(x + w - 110, y + 16, 90, 38, "Done", "vp_close", size=16))
+    top, bottom = y + 90, y + h - 16
+    yy = top - picker_scroll
+    seen = lambda yy_, hh: yy_ >= top and yy_ + hh <= bottom
+
+    def row(label, sub, action, chosen, hh=46):
+        nonlocal yy
+        if seen(yy, hh):
+            hover = x + 20 <= mouse_pos[0] < x + w - 20 and yy <= mouse_pos[1] < yy + hh
+            rounded_rect(img, x + 20, yy, w - 40, hh, ACCENT if chosen else
+                         (BORDER if hover else CARD_LIGHT), 12)
+            painter.text((x + 38, yy + hh / 2), label, 19, BG if chosen else TEXT, True, "lm")
+            if sub:
+                painter.text((x + w - 38, yy + hh / 2), sub, 15,
+                             BG if chosen else MUTED, False, "rm")
+            buttons.append(Button(x + 20, yy, w - 40, hh, "", action))
+        yy += hh + 8
+
+    def title(text):
+        nonlocal yy
+        if seen(yy, 24):
+            painter.text((x + 24, yy + 6), text, 16, MUTED, True)
+        yy += 32
+
+    auto = not speaker.fixed_voice and face_voice.manual is None
+    row("Automatic - by the face", "age + gender, changes with the person",
+        "vp_auto", auto)
+    title("BY TYPE  (always this type, whoever is signing)")
+    tw = (w - 40 - 2 * 8) // 3                         # 3 per line
+    for i, (_, name) in enumerate(VOICES):
+        tx, ty = x + 20 + (i % 3) * (tw + 8), yy + (i // 3) * 48
+        if seen(ty, 40):
+            chosen = not speaker.fixed_voice and face_voice.manual == i
+            hover = tx <= mouse_pos[0] < tx + tw and ty <= mouse_pos[1] < ty + 40
+            rounded_rect(img, tx, ty, tw, 40, ACCENT if chosen else
+                         (BORDER if hover else CARD_LIGHT), 12)
+            painter.text((tx + tw / 2, ty + 20), name, 18, BG if chosen else TEXT,
+                         True, "mm")
+            buttons.append(Button(tx, ty, tw, 40, "", f"vp_type|{i}"))
+    yy += 2 * 48 + 8
+    title("ELEVENLABS VOICES  (always this exact voice)")
+    if speaker.voices_status:
+        if seen(yy, 24):
+            painter.text((x + 24, yy + 4), speaker.voices_status, 17, YELLOW, True)
+        yy += 34
+    for k, v in enumerate(speaker.voice_list):
+        sub = "  ·  ".join(s for s in (v["gender"], v["age"], v["accent"]) if s)
+        row(v["name"], sub, f"vp_voice|{k}", speaker.fixed_voice == v["id"])
+    picker_scroll_max = max(0, yy + picker_scroll - bottom)
+    picker_scroll = min(picker_scroll, picker_scroll_max)
+    if picker_scroll_max:
+        hh = bottom - top
+        bar = max(30, hh * hh // (hh + picker_scroll_max))
+        rounded_rect(img, x + w - 12, top + (hh - bar) * picker_scroll // picker_scroll_max,
+                     5, bar, BORDER, 2)
+
+
 def handle_click(x, y):
     """Runs the button under the mouse. Returns the action name (or None)."""
     global editing, list_tab, app_mode, state, dynamic, typed, message
-    global sign_choice, redo_after_delete
+    global sign_choice, redo_after_delete, voice_picker
     for b in reversed(buttons):            # buttons drawn last are on top
         if not b.hit(x, y):
             continue
@@ -2536,8 +2693,21 @@ def handle_click(x, y):
             state = "await_letter"
         elif a == "videos" and state == "idle":
             train_from_word_videos(WORDS_VIDEO_DIR, legacy_db)
-        elif a == "voice":
-            face_voice.cycle()
+        elif a == "voice":                     # open / close the voice picker
+            voice_picker = not voice_picker
+        elif a == "vp_close":
+            voice_picker = False
+        elif a == "vp_auto":                   # back to: voice by the face
+            face_voice.manual = None
+            speaker.choose_voice(None)
+        elif a.startswith("vp_type|"):         # always this type of voice
+            face_voice.manual = int(a.split("|")[1])
+            speaker.choose_voice(None)
+            speaker.preview(face_voice.manual)
+        elif a.startswith("vp_voice|"):        # always this ElevenLabs voice
+            k = int(a.split("|")[1])
+            if k < len(speaker.voice_list):
+                speaker.choose_voice(speaker.voice_list[k])
         elif a == "mute":
             speaker.toggle_mute()
         elif a in ("kind_still", "kind_moving") and state == "typing_word":
@@ -3029,6 +3199,10 @@ with vision.HandLandmarker.create_from_options(options) as landmarker, \
             continue
         key = raw if raw < 256 else 0
         ch = chr(key).lower()               # works with Caps Lock on too
+        if voice_picker:                    # voice window open: V / ESC closes it
+            if ch == "v" or key in (27, 10, 13):
+                voice_picker = False
+            continue
         if state == "idle":
             if ch == "q":
                 break
@@ -3058,7 +3232,7 @@ with vision.HandLandmarker.create_from_options(options) as landmarker, \
             elif ch == "m":
                 app_mode = "menu"
             elif ch == "v":
-                face_voice.cycle()                  # change the voice by hand
+                voice_picker = True                 # choose the voice by hand
             elif ch == "s":
                 speaker.toggle_mute()
             elif key in (8, 127) and spelled_text:

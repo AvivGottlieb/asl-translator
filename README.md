@@ -56,7 +56,7 @@ At the start screen choose a mode:
 | `D` | teach a **moving sign** |
 | `T` | learn words from videos in `asl_word_videos/<WORD>/` |
 | `N` | calibrate your relaxed face (for mood detection) |
-| `V` / **Voice** button | change the voice by hand (it is chosen from the face's age + gender) |
+| `V` / **Voice** button | open the **voice picker**: *Automatic* (by the face's age + gender), a fixed *type* (e.g. Adult woman), or one exact **ElevenLabs voice** from your account. Click a voice to hear it; the choice is remembered (`voice_choice.json`) |
 | `S` / **Sound** button | sound on / off |
 | `F` / `F11` | full screen |
 | `M` | back to the menu |

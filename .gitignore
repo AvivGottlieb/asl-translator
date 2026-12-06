@@ -227,3 +227,4 @@ __marimo__/
 .vscode/
 asl_deleted/
 audio_cache/
+voice_choice.json
