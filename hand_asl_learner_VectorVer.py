@@ -4,33 +4,54 @@ import numpy as np
 import mediapipe as mp
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
+from face_age_gender import FaceVoice     # face -> age group + gender (voice)
 
 # ----------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------
-DB_DIR = "asl_database"        # letters (one hand): one sub-folder per letter
-WORD_DB_DIR = "asl_word_database"  # words (two hands): one sub-folder per word
+HERE = os.path.dirname(os.path.abspath(__file__))   # folder of this script
+DB_DIR = os.path.join(HERE, "asl_database")  # static letters: one sub-folder per letter
+MOTION_DB_DIR = os.path.join(HERE, "asl_motion_database")  # dynamic letters (J, Z)
 SAMPLES_PER_LETTER = 200      # vectors saved each time you record a letter
-SAMPLES_PER_WORD = 200        # vectors saved each time you record a word
 CAPTURE_EVERY_N_FRAMES = 3     # spacing between saved samples (variety)
 DELETE_OLD_IMAGES = False      # True = also delete .jpg files from older versions
                                # when they are converted to vectors
 K_NEIGHBORS = 5                # how many closest stored samples vote
-UNKNOWN_DISTANCE = 0.8         # larger distance than this -> show "?" (letters)
-WORD_UNKNOWN_DISTANCE = 1.2    # same for words (two hands = longer vector)
-HAND_OFFSET_WEIGHT = 0.5       # how much the distance between hands matters
-WORD_COUNTDOWN_SECONDS = 3     # time to get both hands in place
-MAX_WORD_LENGTH = 30
+UNKNOWN_DISTANCE = 0.8         # larger distance than this -> show "?"
+
+# --- Dynamic letters (a movement, not a still pose) ---
+# Only the PATH of two fingertips is saved (no video): 16 points each,
+# plus the average hand shape during the movement.
+SAMPLES_PER_MOTION = 30        # movements to record each time (M + letter);
+                               # press M + the letter again to add 30 more
+MOTION_TIPS = (8, 20)          # index tip (draws Z) and pinky tip (draws J)
+MOTION_POINTS = 16             # each path is resampled to this many points
+SHAPE_WEIGHT = 0.5             # how much the hand shape matters vs. the path
+MOTION_UNKNOWN_DISTANCE = 2.5  # larger distance than this -> not a known movement
+MOTION_START_SPEED = 0.06      # fingertip speed (palm sizes / frame) that starts a movement
+MOTION_STOP_SPEED = 0.03       # below this the hand counts as "still"
+MOTION_STILL_FRAMES = 6        # still frames in a row that end a movement
+SPEED_SMOOTH_FRAMES = 3        # speed is averaged over this many frames
+MOTION_MIN_FRAMES = 8          # shorter movements are ignored
+MOTION_MAX_FRAMES = 90         # a movement is cut after this many frames
+MOTION_MIN_EXTENT = 1.0        # smaller movements (in palm sizes) are ignored and
+                               # not drawn - raise it if still letters draw a trail
+RESULT_SHOW_SECONDS = 2.0      # how long a recognised movement stays on screen
 
 LETTER_FEATURES = 63           # 21 landmarks * (x, y, z)
-WORD_FEATURES = 63 * 2 + 2     # both hand shapes + offset between the wrists
+MOTION_FEATURES = MOTION_POINTS * 2 * len(MOTION_TIPS) + LETTER_FEATURES
 
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/"
              "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task")
-MODEL_PATH = "hand_landmarker.task"
+MODEL_PATH = os.path.join(HERE, "hand_landmarker.task")
 if not os.path.exists(MODEL_PATH):
     print("Downloading model...")
     urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
+
+# MediaPipe can't open files whose path has Hebrew (non-English) characters
+# on Windows, so Python reads the model and hands MediaPipe the bytes.
+with open(MODEL_PATH, "rb") as f:
+    MODEL_BYTES = f.read()
 
 # Landmark indices
 WRIST = 0
@@ -45,6 +66,7 @@ PALM_POINTS = [0, 5, 9, 13, 17]
 CONNECTIONS = [(0,1),(1,2),(2,3),(3,4),(0,5),(5,6),(6,7),(7,8),
                (5,9),(9,10),(10,11),(11,12),(9,13),(13,14),(14,15),(15,16),
                (13,17),(17,18),(18,19),(19,20),(0,17)]
+TRAIL_COLORS = [(255, 0, 255), (255, 255, 0)]   # index = magenta, pinky = cyan
 
 
 def unit(v):
@@ -82,25 +104,109 @@ def make_features(pts, side):
     return p.flatten()
 
 
-def make_word_features(hands):
-    """hands: list of two (pts, side) tuples. Returns a 128-number vector:
-    left hand shape + right hand shape + where the right wrist is
-    relative to the left wrist (measured in palm sizes)."""
-    (a, side_a), (b, side_b) = hands
-    if side_a != side_b:
-        left, right = (a, b) if side_a == "Left" else (b, a)
-    else:   # both reported as the same side: fall back to screen position
-        left, right = (a, b) if a[WRIST, 0] <= b[WRIST, 0] else (b, a)
+def resample(path, n):
+    """Stretch/squeeze a (T, 2) path to exactly n points (speed-independent)."""
+    path = np.asarray(path, dtype=np.float32)
+    t_old = np.linspace(0, 1, len(path))
+    t_new = np.linspace(0, 1, n)
+    return np.stack([np.interp(t_new, t_old, path[:, k])
+                     for k in range(path.shape[1])], axis=1)
 
-    palm = (np.linalg.norm(left[9] - left[WRIST]) +
-            np.linalg.norm(right[9] - right[WRIST])) / 2
-    offset = right[WRIST, :2] - left[WRIST, :2]
-    if palm > 0:
-        offset = offset / palm
 
-    return np.concatenate([make_features(left, "Left"),
-                           make_features(right, "Right"),
-                           offset * HAND_OFFSET_WEIGHT])
+def make_motion_features(frames, side):
+    """Turns one movement into a fixed-size vector:
+    the path of each fingertip in MOTION_TIPS (start = 0,0, scaled to the
+    size of the movement, resampled to MOTION_POINTS) + the average hand shape."""
+    tips = np.array([f["tips"] for f in frames], dtype=np.float32)   # (T, tips, 2)
+    tips = tips - tips[0]                      # 1) every path starts at (0, 0)
+    if side == "Left":                         # 2) mirror left hands
+        tips[..., 0] *= -1
+    extent = max(np.ptp(tips[..., 0]), np.ptp(tips[..., 1]))
+    if extent > 0:                             # 3) big or small Z look the same
+        tips /= extent
+    paths = [resample(tips[:, k], MOTION_POINTS).flatten()
+             for k in range(tips.shape[1])]
+    shape = np.mean([f["shape"] for f in frames], axis=0) * SHAPE_WEIGHT
+    return np.concatenate(paths + [shape])
+
+
+# ----------------------------------------------------------------------
+# Motion tracker: notices when the hand starts moving and when it stops,
+# and hands back the frames of one complete movement.
+# ----------------------------------------------------------------------
+class MotionTracker:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.frames = []
+        self.active = False
+        self.still = 0
+        self.recent_tips = []     # last few fingertip positions (to smooth jitter)
+        self.prev_frame = None
+        self.side = None
+        self.palm = 1.0
+
+    def _tip_extents(self):
+        """How far each fingertip has travelled in the current movement
+        (biggest of width/height of its path, in palm sizes)."""
+        path = np.array([f["tips"] for f in self.frames])          # (T, tips, 2)
+        return np.maximum(np.ptp(path[..., 0], axis=0),
+                          np.ptp(path[..., 1], axis=0)) / self.palm
+
+    @property
+    def significant(self):
+        """True only when the current movement is big and long enough to be a
+        moving letter - small adjustments of a still letter stay False."""
+        return (self.active and len(self.frames) >= MOTION_MIN_FRAMES
+                and float(self._tip_extents().max()) >= MOTION_MIN_EXTENT)
+
+    def main_tip(self):
+        """Index (in MOTION_TIPS) of the fingertip that is doing the drawing."""
+        return int(np.argmax(self._tip_extents()))
+
+    def update(self, px, side, shape):
+        """Call once per frame with the first hand. Returns (frames, side) when
+        a movement has just finished, otherwise None."""
+        tips = np.array([px[t] for t in MOTION_TIPS], dtype=np.float32)
+        palm = float(np.linalg.norm(np.subtract(px[9], px[WRIST]))) or 1.0
+        self.palm = palm
+        # Speed = average movement per frame over the last few frames, so the
+        # camera's small jitter doesn't look like movement.
+        self.recent_tips = (self.recent_tips + [tips])[-SPEED_SMOOTH_FRAMES - 1:]
+        span = len(self.recent_tips) - 1
+        speed = (0.0 if span == 0 else
+                 float(np.max(np.linalg.norm(tips - self.recent_tips[0], axis=1)))
+                 / span / palm)
+        frame = {"tips": tips, "shape": shape}
+
+        if not self.active:
+            if speed > MOTION_START_SPEED:     # hand started moving
+                self.active = True
+                self.side = side
+                self.still = 0
+                self.frames = [self.prev_frame, frame] if self.prev_frame else [frame]
+            self.prev_frame = frame
+            return None
+
+        self.frames.append(frame)
+        self.still = self.still + 1 if speed < MOTION_STOP_SPEED else 0
+        if self.still < MOTION_STILL_FRAMES and len(self.frames) < MOTION_MAX_FRAMES:
+            return None
+
+        # Movement finished: drop the still frames at the end
+        frames = self.frames[:-self.still] if self.still else self.frames
+        side = self.side
+        self.active = False
+        self.frames = []
+        self.still = 0
+        self.prev_frame = frame
+
+        path = np.array([f["tips"] for f in frames])
+        extent = max(np.ptp(path[..., 0]), np.ptp(path[..., 1])) / palm
+        if len(frames) >= MOTION_MIN_FRAMES and extent >= MOTION_MIN_EXTENT:
+            return frames, side
+        return None
 
 
 # ----------------------------------------------------------------------
@@ -111,6 +217,7 @@ class GestureDB:
         self.root = root
         self.n_features = n_features
         self.unknown_distance = unknown_distance
+        self.last_distance = None
         os.makedirs(root, exist_ok=True)
         self.X = np.empty((0, n_features))
         self.labels = []
@@ -118,10 +225,10 @@ class GestureDB:
         print(f"Loaded {len(self.labels)} samples for {kind}: "
               f"{sorted(set(self.labels)) or 'none yet'}")
 
-    def _path(self, name):
-        return os.path.join(self.root, name, "vectors.npy")
+    def _path(self, letter):
+        return os.path.join(self.root, letter, "vectors.npy")
 
-    def _migrate_old_files(self, name, folder):
+    def _migrate_old_files(self, letter, folder):
         """Older versions saved one .npy + .jpg per sample. Merge the vectors
         into the single compact file; delete the redundant .npy files."""
         old = [f for f in os.listdir(folder)
@@ -129,9 +236,9 @@ class GestureDB:
         if not old:
             return
         merged = [np.load(os.path.join(folder, f)) for f in old]
-        if os.path.exists(self._path(name)):
-            merged = list(np.load(self._path(name)).astype(np.float32)) + merged
-        np.save(self._path(name), np.array(merged).astype(np.float16))
+        if os.path.exists(self._path(letter)):
+            merged = list(np.load(self._path(letter)).astype(np.float32)) + merged
+        np.save(self._path(letter), np.array(merged).astype(np.float16))
         for f in old:
             os.remove(os.path.join(folder, f))
         if DELETE_OLD_IMAGES:
@@ -141,36 +248,37 @@ class GestureDB:
 
     def load(self):
         feats, labels = [], []
-        for name in sorted(os.listdir(self.root)):
-            folder = os.path.join(self.root, name)
+        for letter in sorted(os.listdir(self.root)):
+            folder = os.path.join(self.root, letter)
             if not os.path.isdir(folder):
                 continue
-            self._migrate_old_files(name, folder)
-            if os.path.exists(self._path(name)):
-                vecs = np.load(self._path(name)).astype(np.float32)
+            self._migrate_old_files(letter, folder)
+            if os.path.exists(self._path(letter)):
+                vecs = np.load(self._path(letter)).astype(np.float32)
                 feats.extend(vecs)
-                labels.extend([name] * len(vecs))
+                labels.extend([letter] * len(vecs))
         if feats:
             self.X = np.array(feats)
         self.labels = labels
 
-    def add_sample(self, name, features):
-        """Append one vector to this letter's / word's single vectors.npy."""
-        folder = os.path.join(self.root, name)
-        os.makedirs(folder, exist_ok=True)         # new folder per label
-        path = self._path(name)
+    def add_sample(self, letter, features):
+        """Append one vector to the letter's single vectors.npy."""
+        folder = os.path.join(self.root, letter)
+        os.makedirs(folder, exist_ok=True)         # new folder per letter
+        path = self._path(letter)
         old = (np.load(path) if os.path.exists(path)
                else np.empty((0, self.n_features)))
         np.save(path, np.vstack([old, features]).astype(np.float16))
         self.X = np.vstack([self.X, features])
-        self.labels.append(name)
+        self.labels.append(letter)
 
     def predict(self, features):
-        """k-nearest-neighbour vote. Returns (label or '?', confidence)."""
+        """k-nearest-neighbour vote. Returns (letter or '?', confidence)."""
         if len(self.labels) == 0:
             return None, 0.0
         d = np.linalg.norm(self.X - features, axis=1)
         order = np.argsort(d)[:K_NEIGHBORS]
+        self.last_distance = float(d[order[0]])
         if d[order[0]] > self.unknown_distance:
             return "?", 0.0
         votes = {}
@@ -180,166 +288,190 @@ class GestureDB:
         return best, votes[best] / sum(votes.values())
 
 
-letter_db = GestureDB(DB_DIR, LETTER_FEATURES, UNKNOWN_DISTANCE, "letters")
-word_db = GestureDB(WORD_DB_DIR, WORD_FEATURES, WORD_UNKNOWN_DISTANCE, "words")
+def run():
+    letter_db = GestureDB(DB_DIR, LETTER_FEATURES, UNKNOWN_DISTANCE, "letters")
+    motion_db = GestureDB(MOTION_DB_DIR, MOTION_FEATURES,
+                          MOTION_UNKNOWN_DISTANCE, "moving letters")
+    tracker = MotionTracker()
+    face_voice = FaceVoice()
 
-options = vision.HandLandmarkerOptions(
-    base_options=mp_python.BaseOptions(model_asset_path=MODEL_PATH),
-    running_mode=vision.RunningMode.VIDEO,
-    num_hands=2,
-    min_hand_detection_confidence=0.5,
-    min_tracking_confidence=0.5,
-)
+    options = vision.HandLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_buffer=MODEL_BYTES),
+        running_mode=vision.RunningMode.VIDEO,
+        num_hands=2,
+        min_hand_detection_confidence=0.5,
+        min_tracking_confidence=0.5,
+    )
 
-# Recording states:
-#   letters: "idle" -> "await_letter" -> "capturing" -> "idle"
-#   words:   "idle" -> "typing_word" -> "countdown" -> "capturing_word" -> "idle"
-state = "idle"
-rec_label = None
-rec_count = 0
-typed = ""
-countdown_end = 0.0
-frame_counter = 0
-last_ts = -1
+    # Recording states:
+    #   still letters:  "idle" -> "await_letter" -> "capturing" -> "idle"
+    #   moving letters: "idle" -> "await_motion" -> "capturing_motion" -> "idle"
+    state = "idle"
+    rec_letter = None
+    rec_count = 0
+    frame_counter = 0
+    last_ts = -1
+    motion_result = None      # (text, until_time) of the last recognised movement
 
-cap = cv2.VideoCapture(0)   # try 1 if you have multiple cameras
-with vision.HandLandmarker.create_from_options(options) as landmarker:
-    while cap.isOpened():
-        ok, frame = cap.read()
-        if not ok:
-            break
-        frame = cv2.flip(frame, 1)                       # mirror view
-        h, w = frame.shape[:2]
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-        ts = int(cv2.getTickCount() / cv2.getTickFrequency() * 1000)
-        ts = max(ts, last_ts + 1)                        # must strictly increase
-        last_ts = ts
-        result = landmarker.detect_for_video(mp_img, ts)
-        frame_counter += 1
-
-        if state == "countdown" and time.time() >= countdown_end:
-            state = "capturing_word"
-
-        hands = []     # (pts, side) for every detected hand
-        for i, lms in enumerate(result.hand_landmarks):
-            pts = np.array([[l.x, l.y, l.z] for l in lms])
-            px = [(int(p[0] * w), int(p[1] * h)) for p in pts]
-            side = result.handedness[i][0].category_name
-            hands.append((pts, side))
-
-            # Draw skeleton
-            for a, b in CONNECTIONS:
-                cv2.line(frame, px[a], px[b], (0, 255, 0), 2)
-            for p in px:
-                cv2.circle(frame, p, 4, (0, 0, 255), -1)
-            for name, j in FINGERS.items():
-                cv2.circle(frame, px[j[3]], 9, (255, 0, 0), 2)
-
-            # Palm center + normal
-            info = analyze(pts)
-            pc = info["palm_center"]
-            pc_px = (int(pc[0] * w), int(pc[1] * h))
-            cv2.circle(frame, pc_px, 8, (0, 255, 255), -1)
-            n = info["palm_normal"]
-            end = (int(pc_px[0] + n[0] * 80), int(pc_px[1] + n[1] * 80))
-            cv2.arrowedLine(frame, pc_px, end, (0, 255, 255), 3)
-
-            up = [k for k, v in info["extended"].items() if v]
-            cv2.putText(frame, f"{side}: {','.join(up)}",
-                        (px[0][0], px[0][1] + 75),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-
-        # --- Letters: one hand ---
-        if hands:
-            features = make_features(*hands[0])
-            if (state == "capturing"
-                    and frame_counter % CAPTURE_EVERY_N_FRAMES == 0):
-                letter_db.add_sample(rec_label, features)
-                rec_count += 1
-                if rec_count >= SAMPLES_PER_LETTER:
-                    print(f"Saved {rec_count} vectors for '{rec_label}'.")
-                    state = "idle"
-
-        # --- Words: both hands ---
-        if (state == "capturing_word" and len(hands) == 2
-                and frame_counter % CAPTURE_EVERY_N_FRAMES == 0):
-            word_db.add_sample(rec_label, make_word_features(hands))
-            rec_count += 1
-            if rec_count >= SAMPLES_PER_WORD:
-                print(f"Saved {rec_count} vectors for '{rec_label}'.")
-                state = "idle"
-
-        # --- Recognition: one hand -> letter, two hands -> word ---
-        if state == "idle" and hands:
-            if len(hands) == 2:
-                guess, conf = word_db.predict(make_word_features(hands))
-                label = ("no word library yet" if guess is None
-                         else f"Word: {guess.replace('_', ' ')} ({conf:.0%})")
-            else:
-                guess, conf = letter_db.predict(make_features(*hands[0]))
-                label = ("no letter library yet" if guess is None
-                         else f"Letter: {guess} ({conf:.0%})")
-            cv2.putText(frame, label, (10, h - 20),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0, 255, 255), 3)
-
-        # --- On-screen instructions ---
-        if state == "idle":
-            msg = "R = record letter | W = record word | Q = quit"
-        elif state == "await_letter":
-            msg = "Press the LETTER key (A-Z) to record | ESC = cancel"
-        elif state == "typing_word":
-            msg = f"Type word, ENTER = ok, ESC = cancel: {typed}_"
-        elif state == "countdown":
-            left_s = max(1, int(np.ceil(countdown_end - time.time())))
-            msg = f"Get ready for '{rec_label}': {left_s}"
-        elif state == "capturing":
-            msg = f"Recording '{rec_label}': {rec_count}/{SAMPLES_PER_LETTER} - hold the gesture"
-        else:
-            msg = f"Recording '{rec_label}': {rec_count}/{SAMPLES_PER_WORD}"
-            if len(hands) < 2:
-                msg += " - SHOW BOTH HANDS"
-        cv2.putText(frame, msg, (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7, (0, 200, 255), 2)
-
-        cv2.imshow("ASL learner", frame)
-        key = cv2.waitKey(1) & 0xFF
-        if key == 255:
-            continue
-        if state == "idle":
-            if key == ord("q"):
+    cap = cv2.VideoCapture(0)   # try 1 if you have multiple cameras
+    with vision.HandLandmarker.create_from_options(options) as landmarker:
+        while cap.isOpened():
+            ok, frame = cap.read()
+            if not ok:
                 break
-            if key == ord("r"):
-                state = "await_letter"
-            elif key == ord("w"):
-                typed = ""
-                state = "typing_word"
-        elif state == "await_letter":
-            if key == 27:                                 # ESC
-                state = "idle"
-            elif chr(key).isascii() and chr(key).isalpha():
-                rec_label = chr(key).upper()
-                rec_count = 0
-                state = "capturing"
-        elif state == "typing_word":
-            if key == 27:
-                state = "idle"
-            elif key in (10, 13):                         # ENTER
-                word = typed.strip().replace(" ", "_")
-                if word:
-                    rec_label = word
-                    rec_count = 0
-                    countdown_end = time.time() + WORD_COUNTDOWN_SECONDS
-                    state = "countdown"
-            elif key in (8, 127):                         # BACKSPACE
-                typed = typed[:-1]
-            else:
-                c = chr(key)
-                if (c.isascii() and (c.isalnum() or c in " -")
-                        and len(typed) < MAX_WORD_LENGTH):
-                    typed += c.upper()
-        elif key == 27:          # ESC cancels countdown / stops recording early
-            state = "idle"
+            frame = cv2.flip(frame, 1)                       # mirror view
+            h, w = frame.shape[:2]
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            ts = int(cv2.getTickCount() / cv2.getTickFrequency() * 1000)
+            ts = max(ts, last_ts + 1)                        # must strictly increase
+            last_ts = ts
+            result = landmarker.detect_for_video(mp_img, ts)
+            frame_counter += 1
+            face_voice.update(frame, mp_img, ts, frame_counter)
+            now = time.time()
+            first_hand = None                                # (px, side, features)
 
-cap.release()
-cv2.destroyAllWindows()
+            for i, lms in enumerate(result.hand_landmarks):
+                pts = np.array([[l.x, l.y, l.z] for l in lms])
+                px = [(int(p[0] * w), int(p[1] * h)) for p in pts]
+                side = result.handedness[i][0].category_name
+
+                # Draw skeleton
+                for a, b in CONNECTIONS:
+                    cv2.line(frame, px[a], px[b], (0, 255, 0), 2)
+                for p in px:
+                    cv2.circle(frame, p, 4, (0, 0, 255), -1)
+                for name, j in FINGERS.items():
+                    cv2.circle(frame, px[j[3]], 9, (255, 0, 0), 2)
+
+                # Palm center + normal
+                info = analyze(pts)
+                pc = info["palm_center"]
+                pc_px = (int(pc[0] * w), int(pc[1] * h))
+                cv2.circle(frame, pc_px, 8, (0, 255, 255), -1)
+                n = info["palm_normal"]
+                end = (int(pc_px[0] + n[0] * 80), int(pc_px[1] + n[1] * 80))
+                cv2.arrowedLine(frame, pc_px, end, (0, 255, 255), 3)
+
+                features = make_features(pts, side)
+                if i == 0:
+                    first_hand = (px, side, features)
+
+                # --- Recording a still letter (first hand only) ---
+                if (state == "capturing" and i == 0
+                        and frame_counter % CAPTURE_EVERY_N_FRAMES == 0):
+                    letter_db.add_sample(rec_letter, features)
+                    rec_count += 1
+                    if rec_count >= SAMPLES_PER_LETTER:
+                        print(f"Saved {rec_count} vectors for '{rec_letter}'.")
+                        state = "idle"
+
+                # --- Recognition of still letters ---
+                if state == "idle":
+                    if i == 0 and tracker.significant:
+                        label = "moving..."
+                    else:
+                        letter, conf = letter_db.predict(features)
+                        label = ("no library yet" if letter is None
+                                 else f"{letter} ({conf:.0%})")
+                    cv2.putText(frame, label, (px[0][0], px[0][1] + 40),
+                                cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0, 255, 255), 3)
+
+                up = [k for k, v in info["extended"].items() if v]
+                cv2.putText(frame, f"{side}: {','.join(up)}",
+                            (px[0][0], px[0][1] + 75),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+
+            # --- Moving letters: follow the first hand over time ---
+            if first_hand is None:
+                tracker.reset()
+            else:
+                done = tracker.update(*first_hand)
+                if done is not None:
+                    motion_vec = make_motion_features(*done)
+                    if state == "capturing_motion":
+                        motion_db.add_sample(rec_letter, motion_vec)
+                        rec_count += 1
+                        print(f"Saved movement {rec_count}/{SAMPLES_PER_MOTION} "
+                              f"for '{rec_letter}'.")
+                        if rec_count >= SAMPLES_PER_MOTION:
+                            state = "idle"
+                    elif state == "idle":
+                        guess, conf = motion_db.predict(motion_vec)
+                        if motion_db.last_distance is not None:
+                            print(f"Movement -> {guess} (distance "
+                                  f"{motion_db.last_distance:.2f}, limit "
+                                  f"{MOTION_UNKNOWN_DISTANCE})")
+                        if guess not in (None, "?"):
+                            motion_result = (f"{guess} ({conf:.0%})",
+                                             now + RESULT_SHOW_SECONDS)
+
+            # Draw the path only for a real moving letter (not for small
+            # adjustments of a still letter), and only for the fingertip
+            # that is doing the drawing.
+            if tracker.significant:
+                k = tracker.main_tip()
+                path = np.array([f["tips"][k] for f in tracker.frames], dtype=np.int32)
+                cv2.polylines(frame, [path.reshape(-1, 1, 2)], False,
+                              TRAIL_COLORS[k], 3)
+
+            # Show the last recognised moving letter
+            if motion_result and now < motion_result[1]:
+                cv2.putText(frame, f"Moving letter: {motion_result[0]}",
+                            (10, 75), cv2.FONT_HERSHEY_SIMPLEX, 1.2,
+                            (255, 0, 255), 3)
+
+            # --- On-screen instructions ---
+            if state == "idle":
+                msg = "R = still letter | M = moving letter | V = change voice | Q = quit"
+            elif state == "await_letter":
+                msg = "Press the LETTER key (A-Z) to record | ESC = cancel"
+            elif state == "await_motion":
+                msg = "Press the MOVING LETTER key (e.g. J, Z) | ESC = cancel"
+            elif state == "capturing":
+                msg = (f"Recording '{rec_letter}': {rec_count}/{SAMPLES_PER_LETTER}"
+                       " - hold the gesture")
+            else:
+                msg = (f"Recording moving '{rec_letter}': {rec_count}/"
+                       f"{SAMPLES_PER_MOTION} - do it, then hold still")
+            cv2.putText(frame, msg, (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.7, (0, 200, 255), 2)
+
+            frame = face_voice.draw(frame)
+            cv2.imshow("ASL learner", frame)
+            key = cv2.waitKey(1) & 0xFF
+            if key == 255:
+                continue
+            is_letter = chr(key).isascii() and chr(key).isalpha()
+            ch = chr(key).lower()          # works with Caps Lock on too
+            if state == "idle":
+                if ch == "q" or key == 27:    # Q or ESC = quit
+                    break
+                if ch == "r":
+                    state = "await_letter"
+                elif ch == "m":
+                    state = "await_motion"
+                elif ch == "v":
+                    face_voice.cycle()
+            elif state in ("await_letter", "await_motion"):
+                if key == 27:                                 # ESC
+                    state = "idle"
+                elif is_letter:
+                    rec_letter = chr(key).upper()
+                    rec_count = 0
+                    if state == "await_letter":
+                        state = "capturing"
+                    else:
+                        tracker.reset()
+                        state = "capturing_motion"
+            elif key == 27:                  # ESC stops a recording early
+                state = "idle"
+
+    cap.release()
+    face_voice.close()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    run()
